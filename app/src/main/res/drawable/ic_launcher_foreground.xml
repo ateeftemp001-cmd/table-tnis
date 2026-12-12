@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Goal flag pole & teal emblem -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M53,16 L55,16 L55,36 L53,36 Z" />
+    <path
+        android:fillColor="#0D9488"
+        android:pathData="M46,16 C50,16 53,19 53,23 C53,27 50,30 46,30 C42,30 39,27 39,23 C39,19 42,16 46,16 Z" />
+    <!-- Curved rainbow throw trail -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M54,78 Q24,54 52,32" />
+    <path
+        android:strokeColor="#FBBF24"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M54,78 Q30,58 46,42" />
+    <!-- Purple Sundisc with white rim & star -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,64 C66,64 76,71 76,79 C76,87 66,94 54,94 C42,94 32,87 32,79 C32,71 42,64 54,64 Z" />
+    <path
+        android:fillColor="#6D28D9"
+        android:pathData="M54,66 C64.5,66 73,72 73,79 C73,86 64.5,92 54,92 C43.5,92 35,86 35,79 C35,72 43.5,66 54,66 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,71 L56.5,76.5 L62.5,77 L58,81 L59.5,86.5 L54,83.5 L48.5,86.5 L50,81 L45.5,77 L51.5,76.5 Z" />
+</vector>
