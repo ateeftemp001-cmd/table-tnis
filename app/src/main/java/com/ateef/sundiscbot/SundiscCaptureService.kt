@@ -107,7 +107,6 @@ class SundiscCaptureService : Service() {
     private var prevDefenders: List<Defender> = emptyList()
     private var prevScanTimeMs = 0L
 
-    // Patient sniper state: waits for a wide, stable lane before releasing a throw
     private var waitStartTimeMs = 0L
     private var clearStreakFrames = 0
     private var lockedCtrlX = -1f
@@ -383,7 +382,7 @@ class SundiscCaptureService : Service() {
         )
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("Sundisc 60FPS Sniper Bot Active")
-            .setContentText("Waits patiently for wide open lanes before throwing")
+            .setContentText("Pop-up gate detector + defender swept-path avoidance")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .build()
@@ -473,103 +472,153 @@ class SundiscCaptureService : Service() {
         return purpleHits >= 12
     }
 
-    private data class WallRowInfo(val yScreen: Float, val gapCenterX: Float, val gapHalfW: Float)
+    private data class BarrierState(
+        val anyRaisedWall: Boolean,
+        val barrierY: Float,
+        val blockedCols: BooleanArray,
+        val colStartX: Int,
+        val stepX: Int,
+        val gapCenterX: Float,
+        val gapHalfW: Float
+    )
 
-    private fun detectPinkWallsAndGap(
+    /**
+     * Measures vertical pink-stripe thickness per column (0.31H..0.60H):
+     * - Pop-up striped gate UP: tall pink+white striped wall across the court -> all columns blocked.
+     * - Pop-up striped gate DOWN: thin flat pink floor slot (< 12px) -> all columns open!
+     * - Sliding striped wall: only solid wall columns are blocked while the open gap columns stay clear.
+     */
+    private fun analyzePinkBarrier(
         stripBmp: Bitmap,
         stripTopY: Int,
         threatsOut: MutableList<SundiscAccessibilityService.ThreatBox>
-    ): WallRowInfo? {
-        val x0 = (screenW * 0.12f).toInt()
-        val x1 = (screenW * 0.88f).toInt()
-        val y0 = ((screenH * 0.30f).toInt() - stripTopY).coerceIn(0, stripBmp.height - 1)
-        val y1 = ((screenH * 0.62f).toInt() - stripTopY).coerceIn(y0 + 1, stripBmp.height)
+    ): BarrierState {
+        val x0 = (screenW * 0.14f).toInt()
+        val x1 = (screenW * 0.86f).toInt()
+        val y0 = ((screenH * 0.31f).toInt() - stripTopY).coerceIn(0, stripBmp.height - 1)
+        val y1 = ((screenH * 0.60f).toInt() - stripTopY).coerceIn(y0 + 1, stripBmp.height)
 
         val stepX = 6
-        val cols = (x1 - x0) / stepX
-        if (cols <= 4) return null
+        val stepY = 3
+        val cols = ((x1 - x0) / stepX).coerceAtLeast(1)
+        val colPinkHits = IntArray(cols)
+        val colMinY = IntArray(cols) { Int.MAX_VALUE }
+        val colMaxY = IntArray(cols) { -1 }
 
-        var bestWall: WallRowInfo? = null
-        var bestWallPriorityY = -1f
-
-        for (y in y0 until y1 step 8) {
-            val rowPink = BooleanArray(cols)
-            var pinkCount = 0
+        for (y in y0 until y1 step stepY) {
+            val screenY = stripTopY + y
             for (c in 0 until cols) {
                 val px = x0 + c * stepX
                 val p = stripBmp.getPixel(px, y)
                 val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
-                if (r > 175 && g < 95 && b > 105 && (r - g) > 85) {
-                    rowPink[c] = true
-                    pinkCount++
-                }
-            }
-
-            if (pinkCount >= (cols * 0.22f).toInt()) {
-                val screenY = (stripTopY + y).toFloat()
-
-                var segStart = -1
-                for (c in 0..cols) {
-                    val isP = if (c < cols) rowPink[c] else false
-                    if (isP && segStart < 0) {
-                        segStart = c
-                    } else if (!isP && segStart >= 0) {
-                        if (c - segStart >= 3) {
-                            threatsOut.add(
-                                SundiscAccessibilityService.ThreatBox(
-                                    (x0 + segStart * stepX).toFloat(),
-                                    screenY - 12f,
-                                    (x0 + c * stepX).toFloat(),
-                                    screenY + 12f
-                                )
-                            )
-                        }
-                        segStart = -1
-                    }
-                }
-
-                var gapStart = -1
-                var bestGapStart = -1
-                var bestGapLen = 0
-                for (c in 0..cols) {
-                    val isOpen = if (c < cols) !rowPink[c] else false
-                    if (isOpen && gapStart < 0) {
-                        gapStart = c
-                    } else if (!isOpen && gapStart >= 0) {
-                        val len = c - gapStart
-                        if (len > bestGapLen) {
-                            bestGapLen = len
-                            bestGapStart = gapStart
-                        }
-                        gapStart = -1
-                    }
-                }
-
-                if (bestGapStart >= 0 && bestGapLen >= 5) {
-                    val gLeft = (x0 + bestGapStart * stepX).toFloat()
-                    val gRight = (x0 + (bestGapStart + bestGapLen) * stepX).toFloat()
-                    val gCenter = (gLeft + gRight) * 0.5f
-                    val gHalfW = (gRight - gLeft) * 0.5f
-                    if (screenY > bestWallPriorityY) {
-                        bestWallPriorityY = screenY
-                        bestWall = WallRowInfo(screenY, gCenter, gHalfW)
-                    }
+                // Match both vivid magenta/pink stripes and bright pink top lip
+                val isPinkStripe = r > 165 && g < 115 && b > 90 && (r - g) > 65
+                if (isPinkStripe) {
+                    colPinkHits[c]++
+                    if (screenY < colMinY[c]) colMinY[c] = screenY
+                    if (screenY > colMaxY[c]) colMaxY[c] = screenY
                 }
             }
         }
-        return bestWall
+
+        // A raised barrier has >= 3 vertical pink samples (>= 9px height) in that column;
+        // when the gate drops flat into the floor, height is <= 6px (0-2 samples).
+        val minRaisedHeightPx = (screenH * 0.011f).toInt().coerceAtLeast(10)
+        val blockedCols = BooleanArray(cols)
+        var anyRaised = false
+        var sumBarrierY = 0L
+        var raisedCount = 0
+
+        for (c in 0 until cols) {
+            val hSpan = if (colMaxY[c] >= colMinY[c]) (colMaxY[c] - colMinY[c]) else 0
+            if (colPinkHits[c] >= 3 && hSpan >= minRaisedHeightPx) {
+                blockedCols[c] = true
+                anyRaised = true
+                sumBarrierY += (colMinY[c] + colMaxY[c]) / 2
+                raisedCount++
+            }
+        }
+
+        val avgBarrierY = if (raisedCount > 0) (sumBarrierY.toFloat() / raisedCount) else (screenH * 0.365f)
+
+        // Draw red threat boxes over all raised wall segments
+        var segStart = -1
+        for (c in 0..cols) {
+            val isBlk = if (c < cols) blockedCols[c] else false
+            if (isBlk && segStart < 0) {
+                segStart = c
+            } else if (!isBlk && segStart >= 0) {
+                if (c - segStart >= 2) {
+                    var segTop = Float.MAX_VALUE
+                    var segBot = 0f
+                    for (k in segStart until c) {
+                        if (colMinY[k] < segTop) segTop = colMinY[k].toFloat()
+                        if (colMaxY[k] > segBot) segBot = colMaxY[k].toFloat()
+                    }
+                    threatsOut.add(
+                        SundiscAccessibilityService.ThreatBox(
+                            (x0 + segStart * stepX).toFloat(),
+                            (segTop - 6f).coerceAtLeast(0f),
+                            (x0 + c * stepX).toFloat(),
+                            segBot + 6f
+                        )
+                    )
+                }
+                segStart = -1
+            }
+        }
+
+        // Find widest open gap if barrier is partially open (sliding wall)
+        var gapStart = -1
+        var bestGapStart = -1
+        var bestGapLen = 0
+        for (c in 0..cols) {
+            val isOpen = if (c < cols) !blockedCols[c] else false
+            if (isOpen && gapStart < 0) {
+                gapStart = c
+            } else if (!isOpen && gapStart >= 0) {
+                val len = c - gapStart
+                if (len > bestGapLen) {
+                    bestGapLen = len
+                    bestGapStart = gapStart
+                }
+                gapStart = -1
+            }
+        }
+
+        val hasPartialGap = anyRaised && bestGapStart >= 0 && bestGapLen >= 6
+        val gapCenterX = if (hasPartialGap) (x0 + (bestGapStart + bestGapLen * 0.5f) * stepX) else -1f
+        val gapHalfW = if (hasPartialGap) (bestGapLen * stepX * 0.5f) else 0f
+
+        return BarrierState(anyRaised, avgBarrierY, blockedCols, x0, stepX, gapCenterX, gapHalfW)
     }
 
+    private fun isXBlockedByBarrier(x: Float, barrier: BarrierState): Boolean {
+        if (!barrier.anyRaisedWall) return false
+        val discHalfPad = screenW * 0.045f
+        val leftCol = (((x - discHalfPad) - barrier.colStartX) / barrier.stepX).toInt()
+        val rightCol = (((x + discHalfPad) - barrier.colStartX) / barrier.stepX).toInt()
+        for (c in leftCol..rightCol) {
+            if (c in barrier.blockedCols.indices && barrier.blockedCols[c]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Detects teal defender bots + their bright yellow circular bases and tracks horizontal velocity vx.
+     */
     private fun detectDefenders(
         stripBmp: Bitmap,
         stripTopY: Int,
         nowMs: Long,
         threatsOut: MutableList<SundiscAccessibilityService.ThreatBox>
     ): List<Defender> {
-        val x0 = (screenW * 0.10f).toInt()
-        val x1 = (screenW * 0.90f).toInt()
+        val x0 = (screenW * 0.09f).toInt()
+        val x1 = (screenW * 0.91f).toInt()
         val y0 = ((screenH * 0.29f).toInt() - stripTopY).coerceIn(0, stripBmp.height - 1)
-        val y1 = ((screenH * 0.65f).toInt() - stripTopY).coerceIn(y0 + 1, stripBmp.height)
+        val y1 = ((screenH * 0.66f).toInt() - stripTopY).coerceIn(y0 + 1, stripBmp.height)
 
         val step = 5
         val gw = (x1 - x0) / step
@@ -591,7 +640,7 @@ class SundiscCaptureService : Service() {
 
                 val p = stripBmp.getPixel(x0 + gx * step, py)
                 val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
-                val isTealBot = r < 85 && g in 75..155 && b in 95..170 && (b > r + 28)
+                val isTealBot = r < 90 && g in 70..160 && b in 90..175 && (b > r + 24)
                 if (!isTealBot) continue
 
                 var head = 0; var tail = 0
@@ -620,26 +669,26 @@ class SundiscCaptureService : Service() {
 
                             val np = stripBmp.getPixel(x0 + nx * step, y0 + ny * step)
                             val nr = Color.red(np); val ng = Color.green(np); val nb = Color.blue(np)
-                            if (nr < 85 && ng in 75..155 && nb in 95..170 && (nb > nr + 28)) {
+                            if (nr < 90 && ng in 70..160 && nb in 90..175 && (nb > nr + 24)) {
                                 qx[tail] = nx; qy[tail] = ny; tail++
                             }
                         }
                     }
                 }
 
-                if (count < 6) continue
-                val left = (x0 + minGx * step - 10).toFloat()
-                val right = (x0 + (maxGx + 1) * step + 10).toFloat()
-                val top = (stripTopY + y0 + minGy * step - 14).toFloat()
-                val bottom = (stripTopY + y0 + (maxGy + 1) * step + 14).toFloat()
+                if (count < 5) continue
+                val left = (x0 + minGx * step - 12).toFloat()
+                val right = (x0 + (maxGx + 1) * step + 12).toFloat()
+                val top = (stripTopY + y0 + minGy * step - 16).toFloat()
+                val bottom = (stripTopY + y0 + (maxGy + 1) * step + 18).toFloat()
                 val cx = (left + right) * 0.5f
                 val cy = (top + bottom) * 0.5f
 
                 var vx = 0f
                 val match = prevDefenders.minByOrNull { hypot(it.x - cx, it.y - cy) }
-                if (match != null && hypot(match.x - cx, match.y - cy) < screenW * 0.12f) {
+                if (match != null && hypot(match.x - cx, it.y - cy) < screenW * 0.16f) {
                     val rawVx = (cx - match.x) / dt
-                    vx = match.vx * 0.45f + rawVx * 0.55f
+                    vx = match.vx * 0.35f + rawVx * 0.65f
                 }
 
                 val box = SundiscAccessibilityService.ThreatBox(left, top, right, bottom)
@@ -718,7 +767,7 @@ class SundiscCaptureService : Service() {
 
             val discReady = isDiscReadyOnPad(stripBmp, stripTopY)
             val threats = mutableListOf<SundiscAccessibilityService.ThreatBox>()
-            val wallGap = detectPinkWallsAndGap(stripBmp, stripTopY, threats)
+            val barrier = analyzePinkBarrier(stripBmp, stripTopY, threats)
             val defenders = detectDefenders(stripBmp, stripTopY, now, threats)
             val bonusRing = detectYellowBonusRing(stripBmp, stripTopY)
             stripBmp.recycle()
@@ -741,9 +790,7 @@ class SundiscCaptureService : Service() {
             val goalY = screenH * 0.285f
             val ctrlY = (padY + goalY) * 0.5f
 
-            // Phase 1 (< 2.8s): Patiently wait for high-accuracy straight/gentle-curve lanes.
-            // Phase 2 (>= 2.8s): Unlock full-width curves if a static obstacle permanently blocks center.
-            val candidateMidXs = if (waitedMs < 2800L) {
+            val candidateMidXs = if (waitedMs < 2600L) {
                 floatArrayOf(
                     screenW * 0.50f,
                     screenW * 0.43f, screenW * 0.57f,
@@ -762,39 +809,51 @@ class SundiscCaptureService : Service() {
             var bestCtrlX = padX
             var bestScore = -1e9f
             var bestIsClear = false
+            var blockedByGate = false
 
             for (candCtrlX in candidateMidXs) {
                 var score = 0f
                 var collision = false
 
-                // 1. Wide clearance check through Pink Sliding Wall Gap
-                if (wallGap != null) {
-                    val tWall = ((padY - wallGap.yScreen) / (padY - goalY)).coerceIn(0.05f, 0.95f)
+                // 1. Check Pink Barrier (handles both full-width pop-up gate and partial sliding wall)
+                if (barrier.anyRaisedWall) {
+                    val tWall = ((padY - barrier.barrierY) / (padY - goalY)).coerceIn(0.05f, 0.95f)
                     val discXAtWall = evalBezierX(tWall, padX, candCtrlX, goalX)
-                    val distFromGapCenter = abs(discXAtWall - wallGap.gapCenterX)
-                    val safeMargin = wallGap.gapHalfW - (screenW * 0.055f)
-                    if (safeMargin < 12f || distFromGapCenter > safeMargin) {
+                    if (isXBlockedByBarrier(discXAtWall, barrier)) {
                         collision = true
-                        score -= 900f + distFromGapCenter
+                        blockedByGate = true
+                        score -= 1200f
                     } else {
-                        score += 140f - (distFromGapCenter * 0.35f)
+                        score += 130f
                     }
                 }
 
-                // 2. Extra-wide clearance check against all moving Defender Bots
+                // 2. Swept-corridor check against every moving Defender Bot
                 for (def in defenders) {
                     val tBot = ((padY - def.y) / (padY - goalY)).coerceIn(0.05f, 0.95f)
                     val discXAtBot = evalBezierX(tBot, padX, candCtrlX, goalX)
-                    val flightSec = tBot * 0.48f
-                    val predBotX = (def.x + def.vx * flightSec).coerceIn(screenW * 0.10f, screenW * 0.90f)
-                    val botHalfW = ((def.box.right - def.box.left) * 0.5f) + (screenW * 0.085f)
-                    val clearanceNow = abs(discXAtBot - def.x)
-                    val clearancePred = abs(discXAtBot - predBotX)
-                    if (clearanceNow < botHalfW || clearancePred < botHalfW) {
+                    val tEarly = tBot * 0.34f
+                    val tLate = tBot * 0.68f
+                    val xEarly = (def.x + def.vx * tEarly).coerceIn(screenW * 0.10f, screenW * 0.90f)
+                    val xLate = (def.x + def.vx * tLate).coerceIn(screenW * 0.10f, screenW * 0.90f)
+
+                    val botHalfW = ((def.box.right - def.box.left) * 0.5f) + (screenW * 0.095f)
+                    val sweepMinX = minOf(def.x, xEarly, xLate) - botHalfW
+                    val sweepMaxX = maxOf(def.x, xEarly, xLate) + botHalfW
+
+                    if (discXAtBot in sweepMinX..sweepMaxX) {
                         collision = true
-                        score -= 700f + (botHalfW - minOf(clearanceNow, clearancePred)) * 5f
+                        score -= 850f
                     } else {
-                        score += minOf(clearanceNow, clearancePred).coerceAtMost(screenW * 0.28f) * 0.30f
+                        val edgeDist = minOf(abs(discXAtBot - sweepMinX), abs(discXAtBot - sweepMaxX))
+                        score += edgeDist.coerceAtMost(screenW * 0.25f) * 0.30f
+                        // Prefer curving BEHIND a moving defender rather than in front of its velocity
+                        val movingIntoCurve = def.vx * (discXAtBot - def.x)
+                        if (movingIntoCurve > 0f && abs(def.vx) > screenW * 0.15f) {
+                            score -= 55f
+                        } else if (movingIntoCurve < 0f && abs(def.vx) > screenW * 0.15f) {
+                            score += 35f
+                        }
                     }
                 }
 
@@ -808,7 +867,6 @@ class SundiscCaptureService : Service() {
                     }
                 }
 
-                // Strongly prefer gentle/straight center trajectories when clear
                 score -= abs(candCtrlX - padX) * 0.08f
 
                 if (score > bestScore) {
@@ -818,7 +876,7 @@ class SundiscCaptureService : Service() {
                 }
             }
 
-            // Require 5 consecutive clear frames (~80-100ms) so the shot is rock-solid before firing
+            // 3 consecutive clear frames (~50ms) locks the lane quickly once the pop-up gate drops
             if (discReady && bestIsClear) {
                 if (lockedCtrlX < 0f || abs(bestCtrlX - lockedCtrlX) < screenW * 0.07f) {
                     clearStreakFrames++
@@ -832,7 +890,7 @@ class SundiscCaptureService : Service() {
                 lockedCtrlX = -1f
             }
 
-            val isVerifiedFireReady = discReady && bestIsClear && clearStreakFrames >= 5
+            val isVerifiedFireReady = discReady && bestIsClear && clearStreakFrames >= 3
             val activeCtrlX = if (lockedCtrlX > 0f) lockedCtrlX else bestCtrlX
 
             val curveDelta = activeCtrlX - padX
@@ -858,8 +916,9 @@ class SundiscCaptureService : Service() {
             val status = when {
                 !discReady -> "⠿ ${measuredFps}fps | FLYING..."
                 isVerifiedFireReady -> "⠿ ${measuredFps}fps | CLEAR✓ FIRE"
-                bestIsClear -> "⠿ ${measuredFps}fps | LOCK ${clearStreakFrames}/5"
-                else -> "⠿ ${measuredFps}fps | WAIT (LANE BUSY)"
+                bestIsClear -> "⠿ ${measuredFps}fps | LOCK ${clearStreakFrames}/3"
+                blockedByGate -> "⠿ ${measuredFps}fps | WAIT (GATE UP)"
+                else -> "⠿ ${measuredFps}fps | WAIT (BOT LANE)"
             }
 
             service.updateFieldState(
@@ -872,9 +931,9 @@ class SundiscCaptureService : Service() {
                 goalY = goalY,
                 isDiscReady = discReady,
                 isPathSafe = isVerifiedFireReady,
-                gapCenterX = wallGap?.gapCenterX ?: -1f,
-                gapY = wallGap?.yScreen ?: -1f,
-                gapHalfW = wallGap?.gapHalfW ?: 0f,
+                gapCenterX = barrier.gapCenterX,
+                gapY = if (barrier.gapCenterX > 0f) barrier.barrierY else -1f,
+                gapHalfW = barrier.gapHalfW,
                 bonusX = bonusRing?.first ?: -1f,
                 bonusY = bonusRing?.second ?: -1f,
                 threats = threats,
