@@ -482,12 +482,6 @@ class SundiscCaptureService : Service() {
         val gapHalfW: Float
     )
 
-    /**
-     * Measures vertical pink-stripe thickness per column (0.31H..0.60H):
-     * - Pop-up striped gate UP: tall pink+white striped wall across the court -> all columns blocked.
-     * - Pop-up striped gate DOWN: thin flat pink floor slot (< 12px) -> all columns open!
-     * - Sliding striped wall: only solid wall columns are blocked while the open gap columns stay clear.
-     */
     private fun analyzePinkBarrier(
         stripBmp: Bitmap,
         stripTopY: Int,
@@ -511,7 +505,6 @@ class SundiscCaptureService : Service() {
                 val px = x0 + c * stepX
                 val p = stripBmp.getPixel(px, y)
                 val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
-                // Match both vivid magenta/pink stripes and bright pink top lip
                 val isPinkStripe = r > 165 && g < 115 && b > 90 && (r - g) > 65
                 if (isPinkStripe) {
                     colPinkHits[c]++
@@ -521,8 +514,6 @@ class SundiscCaptureService : Service() {
             }
         }
 
-        // A raised barrier has >= 3 vertical pink samples (>= 9px height) in that column;
-        // when the gate drops flat into the floor, height is <= 6px (0-2 samples).
         val minRaisedHeightPx = (screenH * 0.011f).toInt().coerceAtLeast(10)
         val blockedCols = BooleanArray(cols)
         var anyRaised = false
@@ -541,7 +532,6 @@ class SundiscCaptureService : Service() {
 
         val avgBarrierY = if (raisedCount > 0) (sumBarrierY.toFloat() / raisedCount) else (screenH * 0.365f)
 
-        // Draw red threat boxes over all raised wall segments
         var segStart = -1
         for (c in 0..cols) {
             val isBlk = if (c < cols) blockedCols[c] else false
@@ -568,7 +558,6 @@ class SundiscCaptureService : Service() {
             }
         }
 
-        // Find widest open gap if barrier is partially open (sliding wall)
         var gapStart = -1
         var bestGapStart = -1
         var bestGapLen = 0
@@ -606,9 +595,6 @@ class SundiscCaptureService : Service() {
         return false
     }
 
-    /**
-     * Detects teal defender bots + their bright yellow circular bases and tracks horizontal velocity vx.
-     */
     private fun detectDefenders(
         stripBmp: Bitmap,
         stripTopY: Int,
@@ -685,10 +671,14 @@ class SundiscCaptureService : Service() {
                 val cy = (top + bottom) * 0.5f
 
                 var vx = 0f
-                val match = prevDefenders.minByOrNull { hypot(it.x - cx, it.y - cy) }
-                if (match != null && hypot(match.x - cx, it.y - cy) < screenW * 0.16f) {
-                    val rawVx = (cx - match.x) / dt
-                    vx = match.vx * 0.35f + rawVx * 0.65f
+                var bestDist = screenW * 0.16f
+                for (d in prevDefenders) {
+                    val dist = hypot(d.x - cx, d.y - cy)
+                    if (dist < bestDist) {
+                        bestDist = dist
+                        val rawVx = (cx - d.x) / dt
+                        vx = d.vx * 0.35f + rawVx * 0.65f
+                    }
                 }
 
                 val box = SundiscAccessibilityService.ThreatBox(left, top, right, bottom)
@@ -815,7 +805,6 @@ class SundiscCaptureService : Service() {
                 var score = 0f
                 var collision = false
 
-                // 1. Check Pink Barrier (handles both full-width pop-up gate and partial sliding wall)
                 if (barrier.anyRaisedWall) {
                     val tWall = ((padY - barrier.barrierY) / (padY - goalY)).coerceIn(0.05f, 0.95f)
                     val discXAtWall = evalBezierX(tWall, padX, candCtrlX, goalX)
@@ -828,7 +817,6 @@ class SundiscCaptureService : Service() {
                     }
                 }
 
-                // 2. Swept-corridor check against every moving Defender Bot
                 for (def in defenders) {
                     val tBot = ((padY - def.y) / (padY - goalY)).coerceIn(0.05f, 0.95f)
                     val discXAtBot = evalBezierX(tBot, padX, candCtrlX, goalX)
@@ -847,7 +835,6 @@ class SundiscCaptureService : Service() {
                     } else {
                         val edgeDist = minOf(abs(discXAtBot - sweepMinX), abs(discXAtBot - sweepMaxX))
                         score += edgeDist.coerceAtMost(screenW * 0.25f) * 0.30f
-                        // Prefer curving BEHIND a moving defender rather than in front of its velocity
                         val movingIntoCurve = def.vx * (discXAtBot - def.x)
                         if (movingIntoCurve > 0f && abs(def.vx) > screenW * 0.15f) {
                             score -= 55f
@@ -857,7 +844,6 @@ class SundiscCaptureService : Service() {
                     }
                 }
 
-                // 3. Bonus points if curve threads through the Yellow Multiplier Ring
                 if (bonusRing != null) {
                     val tBonus = ((padY - bonusRing.second) / (padY - goalY)).coerceIn(0.05f, 0.95f)
                     val discXAtBonus = evalBezierX(tBonus, padX, candCtrlX, goalX)
@@ -876,7 +862,6 @@ class SundiscCaptureService : Service() {
                 }
             }
 
-            // 3 consecutive clear frames (~50ms) locks the lane quickly once the pop-up gate drops
             if (discReady && bestIsClear) {
                 if (lockedCtrlX < 0f || abs(bestCtrlX - lockedCtrlX) < screenW * 0.07f) {
                     clearStreakFrames++
