@@ -95,9 +95,9 @@ class SundiscAccessibilityService : AccessibilityService() {
         var threats: List<ThreatBox> = emptyList()
 
         private val safeCurvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FF38BDF8")
+            color = Color.parseColor("#FF4ADE80")
             style = Paint.Style.STROKE
-            strokeWidth = 8f
+            strokeWidth = 8.5f
             strokeCap = Paint.Cap.ROUND
         }
         private val waitCurvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -147,13 +147,11 @@ class SundiscAccessibilityService : AccessibilityService() {
             super.onDraw(canvas)
             if (!active || padX <= 0f || goalX <= 0f) return
 
-            // 1. Highlight detected defender bots & pink walls in red
             for (t in threats) {
                 canvas.drawRoundRect(RectF(t.left, t.top, t.right, t.bottom), 14f, 14f, threatFillPaint)
                 canvas.drawRoundRect(RectF(t.left, t.top, t.right, t.bottom), 14f, 14f, threatStrokePaint)
             }
 
-            // 2. Highlight open pink-wall gap with green brackets
             if (gapCenterX > 0f && gapY > 0f && gapHalfW > 10f) {
                 val gl = gapCenterX - gapHalfW
                 val gr = gapCenterX + gapHalfW
@@ -162,18 +160,15 @@ class SundiscAccessibilityService : AccessibilityService() {
                 canvas.drawLine(gl, gapY, gr, gapY, gapPaint)
             }
 
-            // 3. Highlight yellow bonus ring
             if (bonusX > 0f && bonusY > 0f) {
                 canvas.drawCircle(bonusX, bonusY, width * 0.042f, bonusRingPaint)
             }
 
-            // 4. Draw quadratic Bezier trajectory arc from launch pad -> curve apex -> goal flag
             bezierPath.reset()
             bezierPath.moveTo(padX, padY)
             bezierPath.quadTo(ctrlX, ctrlY, goalX, goalY)
             canvas.drawPath(bezierPath, if (isPathSafe) safeCurvePaint else waitCurvePaint)
 
-            // 5. Apex control ring & goal flag target ring
             canvas.drawCircle(ctrlX, ctrlY, 13f, dotPaint)
             val gr = width * 0.048f
             canvas.drawCircle(goalX, goalY, gr, goalFillPaint)
@@ -399,16 +394,18 @@ class SundiscAccessibilityService : AccessibilityService() {
         if (!isAutoPlayMode || !isDiscReady || !isPathSafe || isGestureRunning) return
 
         val now = System.currentTimeMillis()
-        if (now - lastThrowTimeMs < 780L) return
+        // Patient 1.35s cooldown so the previous disc completely lands and reloads before next throw
+        if (now - lastThrowTimeMs < 1350L) return
 
         lastThrowTimeMs = now
         isGestureRunning = true
 
+        // Deliberate 230ms Bezier swipe for smooth, repeatable curve accuracy
         val path = Path().apply {
             moveTo(padX, padY)
             quadTo(swipeMidX, swipeMidY, swipeEndX, swipeEndY)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 165L, false)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 230L, false)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), gestureCallback, null)
     }
 

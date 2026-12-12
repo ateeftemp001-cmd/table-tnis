@@ -14,7 +14,6 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -63,7 +62,6 @@ class SundiscCaptureService : Service() {
     private lateinit var workerHandler: Handler
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Single-Display MediaCodec + MediaMuxer recorder (Android 14/15/16 compatible)
     private var videoEncoder: MediaCodec? = null
     private var encoderInputSurface: Surface? = null
     private var mediaMuxer: MediaMuxer? = null
@@ -80,7 +78,7 @@ class SundiscCaptureService : Service() {
 
     private val drawPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val recCurvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF38BDF8")
+        color = Color.parseColor("#FF4ADE80")
         style = Paint.Style.STROKE
         strokeWidth = 6f
         strokeCap = Paint.Cap.ROUND
@@ -96,7 +94,6 @@ class SundiscCaptureService : Service() {
         strokeWidth = 3.5f
     }
 
-    // Mirrored overlay state for video recording
     @Volatile private var hasOv = false
     @Volatile private var ovPadX = -1f
     @Volatile private var ovPadY = -1f
@@ -109,6 +106,11 @@ class SundiscCaptureService : Service() {
     private data class Defender(val x: Float, val y: Float, val vx: Float, val box: SundiscAccessibilityService.ThreatBox)
     private var prevDefenders: List<Defender> = emptyList()
     private var prevScanTimeMs = 0L
+
+    // Patient sniper state: waits for a wide, stable lane before releasing a throw
+    private var waitStartTimeMs = 0L
+    private var clearStreakFrames = 0
+    private var lockedCtrlX = -1f
 
     private var isProcessing = false
     private var screenW = 1080
@@ -377,11 +379,11 @@ class SundiscCaptureService : Service() {
         val channelId = "sundisc_bot_channel"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(channelId, "Sundisc 60FPS Curve Bot", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, "Sundisc Patient Sniper Bot", NotificationManager.IMPORTANCE_LOW)
         )
         val notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Sundisc 60FPS Curve Bot Active")
-            .setContentText("Gap finder + defender prediction + auto curve throw")
+            .setContentTitle("Sundisc 60FPS Sniper Bot Active")
+            .setContentText("Waits patiently for wide open lanes before throwing")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .build()
@@ -453,9 +455,6 @@ class SundiscCaptureService : Service() {
         workerHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
     }
 
-    /**
-     * Checks if the purple star disc is loaded and resting on the launch pad at (0.50W, 0.72H).
-     */
     private fun isDiscReadyOnPad(stripBmp: Bitmap, stripTopY: Int): Boolean {
         val cx = (screenW * 0.50f).toInt()
         val cy = ((screenH * 0.72f).toInt() - stripTopY).coerceIn(10, stripBmp.height - 11)
@@ -476,9 +475,6 @@ class SundiscCaptureService : Service() {
 
     private data class WallRowInfo(val yScreen: Float, val gapCenterX: Float, val gapHalfW: Float)
 
-    /**
-     * Scans horizontal bands for pink/magenta striped sliding walls and locates the open gap.
-     */
     private fun detectPinkWallsAndGap(
         stripBmp: Bitmap,
         stripTopY: Int,
@@ -509,11 +505,9 @@ class SundiscCaptureService : Service() {
                 }
             }
 
-            // A sliding pink wall row has substantial pink coverage across the lane
             if (pinkCount >= (cols * 0.22f).toInt()) {
                 val screenY = (stripTopY + y).toFloat()
 
-                // Record solid wall segments as red threat boxes
                 var segStart = -1
                 for (c in 0..cols) {
                     val isP = if (c < cols) rowPink[c] else false
@@ -534,7 +528,6 @@ class SundiscCaptureService : Service() {
                     }
                 }
 
-                // Find largest contiguous non-pink opening (the gap to thread through)
                 var gapStart = -1
                 var bestGapStart = -1
                 var bestGapLen = 0
@@ -557,7 +550,6 @@ class SundiscCaptureService : Service() {
                     val gRight = (x0 + (bestGapStart + bestGapLen) * stepX).toFloat()
                     val gCenter = (gLeft + gRight) * 0.5f
                     val gHalfW = (gRight - gLeft) * 0.5f
-                    // Prefer the wall closest to the player (largest Y) as the immediate hurdle
                     if (screenY > bestWallPriorityY) {
                         bestWallPriorityY = screenY
                         bestWall = WallRowInfo(screenY, gCenter, gHalfW)
@@ -568,9 +560,6 @@ class SundiscCaptureService : Service() {
         return bestWall
     }
 
-    /**
-     * Detects teal defender bots (and their yellow circular bases) and tracks horizontal velocity vx.
-     */
     private fun detectDefenders(
         stripBmp: Bitmap,
         stripTopY: Int,
@@ -602,7 +591,6 @@ class SundiscCaptureService : Service() {
 
                 val p = stripBmp.getPixel(x0 + gx * step, py)
                 val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
-                // Defender teal cylinder body (blue-green, clearly distinct from khaki floor)
                 val isTealBot = r < 85 && g in 75..155 && b in 95..170 && (b > r + 28)
                 if (!isTealBot) continue
 
@@ -647,7 +635,6 @@ class SundiscCaptureService : Service() {
                 val cx = (left + right) * 0.5f
                 val cy = (top + bottom) * 0.5f
 
-                // Match with closest defender from previous frame to estimate horizontal velocity vx
                 var vx = 0f
                 val match = prevDefenders.minByOrNull { hypot(it.x - cx, it.y - cy) }
                 if (match != null && hypot(match.x - cx, match.y - cy) < screenW * 0.12f) {
@@ -722,7 +709,6 @@ class SundiscCaptureService : Service() {
                 return
             }
 
-            // Check for white 'Play again' button at (0.80W, 0.835H)
             val pyPlay = ((screenH * 0.835f).toInt() - stripTopY).coerceIn(0, stripBmp.height - 1)
             val pxPlay = (screenW * 0.80f).toInt()
             val playPixel = stripBmp.getPixel(pxPlay, pyPlay)
@@ -740,58 +726,75 @@ class SundiscCaptureService : Service() {
             prevDefenders = defenders
             prevScanTimeMs = now
 
+            if (!discReady) {
+                waitStartTimeMs = 0L
+                clearStreakFrames = 0
+                lockedCtrlX = -1f
+            } else if (waitStartTimeMs == 0L) {
+                waitStartTimeMs = now
+            }
+
+            val waitedMs = if (waitStartTimeMs > 0L) (now - waitStartTimeMs) else 0L
             val padX = screenW * 0.50f
             val padY = screenH * 0.72f
             val goalX = screenW * 0.50f
             val goalY = screenH * 0.285f
             val ctrlY = (padY + goalY) * 0.5f
 
-            // Evaluate 11 candidate curved paths across the court width (0.14W..0.86W)
-            val candidateMidXs = floatArrayOf(
-                screenW * 0.50f,
-                screenW * 0.42f, screenW * 0.58f,
-                screenW * 0.34f, screenW * 0.66f,
-                screenW * 0.26f, screenW * 0.74f,
-                screenW * 0.19f, screenW * 0.81f,
-                screenW * 0.14f, screenW * 0.86f
-            )
+            // Phase 1 (< 2.8s): Patiently wait for high-accuracy straight/gentle-curve lanes.
+            // Phase 2 (>= 2.8s): Unlock full-width curves if a static obstacle permanently blocks center.
+            val candidateMidXs = if (waitedMs < 2800L) {
+                floatArrayOf(
+                    screenW * 0.50f,
+                    screenW * 0.43f, screenW * 0.57f,
+                    screenW * 0.36f, screenW * 0.64f
+                )
+            } else {
+                floatArrayOf(
+                    screenW * 0.50f,
+                    screenW * 0.42f, screenW * 0.58f,
+                    screenW * 0.34f, screenW * 0.66f,
+                    screenW * 0.26f, screenW * 0.74f,
+                    screenW * 0.18f, screenW * 0.82f
+                )
+            }
 
             var bestCtrlX = padX
             var bestScore = -1e9f
-            var bestIsSafe = false
+            var bestIsClear = false
 
             for (candCtrlX in candidateMidXs) {
                 var score = 0f
                 var collision = false
 
-                // 1. Check clearance through Pink Wall Gap if a sliding wall is active
+                // 1. Wide clearance check through Pink Sliding Wall Gap
                 if (wallGap != null) {
                     val tWall = ((padY - wallGap.yScreen) / (padY - goalY)).coerceIn(0.05f, 0.95f)
                     val discXAtWall = evalBezierX(tWall, padX, candCtrlX, goalX)
                     val distFromGapCenter = abs(discXAtWall - wallGap.gapCenterX)
-                    val safeMargin = (wallGap.gapHalfW - screenW * 0.042f).coerceAtLeast(18f)
-                    if (distFromGapCenter > safeMargin) {
+                    val safeMargin = wallGap.gapHalfW - (screenW * 0.055f)
+                    if (safeMargin < 12f || distFromGapCenter > safeMargin) {
                         collision = true
-                        score -= 800f + distFromGapCenter
+                        score -= 900f + distFromGapCenter
                     } else {
-                        score += 120f - (distFromGapCenter * 0.3f)
+                        score += 140f - (distFromGapCenter * 0.35f)
                     }
                 }
 
-                // 2. Check predicted positions of all moving Defender Bots
+                // 2. Extra-wide clearance check against all moving Defender Bots
                 for (def in defenders) {
                     val tBot = ((padY - def.y) / (padY - goalY)).coerceIn(0.05f, 0.95f)
                     val discXAtBot = evalBezierX(tBot, padX, candCtrlX, goalX)
-                    // Disc flight time from pad to defender row (~0.42s full flight)
-                    val flightSec = tBot * 0.44f
-                    val predBotX = (def.x + def.vx * flightSec).coerceIn(screenW * 0.12f, screenW * 0.88f)
-                    val botHalfW = ((def.box.right - def.box.left) * 0.5f) + screenW * 0.052f
-                    val clearance = abs(discXAtBot - predBotX)
-                    if (clearance < botHalfW) {
+                    val flightSec = tBot * 0.48f
+                    val predBotX = (def.x + def.vx * flightSec).coerceIn(screenW * 0.10f, screenW * 0.90f)
+                    val botHalfW = ((def.box.right - def.box.left) * 0.5f) + (screenW * 0.085f)
+                    val clearanceNow = abs(discXAtBot - def.x)
+                    val clearancePred = abs(discXAtBot - predBotX)
+                    if (clearanceNow < botHalfW || clearancePred < botHalfW) {
                         collision = true
-                        score -= 600f + (botHalfW - clearance) * 4f
+                        score -= 700f + (botHalfW - minOf(clearanceNow, clearancePred)) * 5f
                     } else {
-                        score += clearance.coerceAtMost(screenW * 0.25f) * 0.25f
+                        score += minOf(clearanceNow, clearancePred).coerceAtMost(screenW * 0.28f) * 0.30f
                     }
                 }
 
@@ -801,30 +804,46 @@ class SundiscCaptureService : Service() {
                     val discXAtBonus = evalBezierX(tBonus, padX, candCtrlX, goalX)
                     val bonusDist = abs(discXAtBonus - bonusRing.first)
                     if (bonusDist < screenW * 0.055f) {
-                        score += 45f
+                        score += 50f
                     }
                 }
 
-                // Slight preference for smoother central throws when everything is equally clear
-                score -= abs(candCtrlX - padX) * 0.04f
+                // Strongly prefer gentle/straight center trajectories when clear
+                score -= abs(candCtrlX - padX) * 0.08f
 
                 if (score > bestScore) {
                     bestScore = score
                     bestCtrlX = candCtrlX
-                    bestIsSafe = !collision
+                    bestIsClear = !collision
                 }
             }
 
-            // Convert desired mid-court curve apex (bestCtrlX) into swipe control coordinates
-            val curveDelta = bestCtrlX - padX
-            val swipeMidX = (padX + curveDelta * 1.18f).coerceIn(screenW * 0.08f, screenW * 0.92f)
+            // Require 5 consecutive clear frames (~80-100ms) so the shot is rock-solid before firing
+            if (discReady && bestIsClear) {
+                if (lockedCtrlX < 0f || abs(bestCtrlX - lockedCtrlX) < screenW * 0.07f) {
+                    clearStreakFrames++
+                    lockedCtrlX = if (lockedCtrlX < 0f) bestCtrlX else (lockedCtrlX * 0.4f + bestCtrlX * 0.6f)
+                } else {
+                    clearStreakFrames = 1
+                    lockedCtrlX = bestCtrlX
+                }
+            } else {
+                clearStreakFrames = 0
+                lockedCtrlX = -1f
+            }
+
+            val isVerifiedFireReady = discReady && bestIsClear && clearStreakFrames >= 5
+            val activeCtrlX = if (lockedCtrlX > 0f) lockedCtrlX else bestCtrlX
+
+            val curveDelta = activeCtrlX - padX
+            val swipeMidX = (padX + curveDelta * 1.15f).coerceIn(screenW * 0.10f, screenW * 0.90f)
             val swipeMidY = screenH * 0.575f
-            val swipeEndX = (padX + curveDelta * 0.55f).coerceIn(screenW * 0.16f, screenW * 0.84f)
+            val swipeEndX = (padX + curveDelta * 0.52f).coerceIn(screenW * 0.18f, screenW * 0.82f)
             val swipeEndY = screenH * 0.425f
 
             ovPadX = padX
             ovPadY = padY
-            ovCtrlX = bestCtrlX
+            ovCtrlX = activeCtrlX
             ovCtrlY = ctrlY
             ovGoalX = goalX
             ovGoalY = goalY
@@ -836,28 +855,23 @@ class SundiscCaptureService : Service() {
                 fullRecBmp.recycle()
             }
 
-            val dirTag = when {
-                bestCtrlX < padX - 28f -> "CURVE L"
-                bestCtrlX > padX + 28f -> "CURVE R"
-                else -> "STRAIGHT"
+            val status = when {
+                !discReady -> "⠿ ${measuredFps}fps | FLYING..."
+                isVerifiedFireReady -> "⠿ ${measuredFps}fps | CLEAR✓ FIRE"
+                bestIsClear -> "⠿ ${measuredFps}fps | LOCK ${clearStreakFrames}/5"
+                else -> "⠿ ${measuredFps}fps | WAIT (LANE BUSY)"
             }
-            val stateTag = when {
-                !discReady -> "FLYING"
-                bestIsSafe -> "SAFE✓"
-                else -> "WAIT"
-            }
-            val status = "⠿ ${measuredFps}fps | $stateTag $dirTag"
 
             service.updateFieldState(
                 status = status,
                 padX = padX,
                 padY = padY,
-                ctrlX = bestCtrlX,
+                ctrlX = activeCtrlX,
                 ctrlY = ctrlY,
                 goalX = goalX,
                 goalY = goalY,
                 isDiscReady = discReady,
-                isPathSafe = bestIsSafe,
+                isPathSafe = isVerifiedFireReady,
                 gapCenterX = wallGap?.gapCenterX ?: -1f,
                 gapY = wallGap?.yScreen ?: -1f,
                 gapHalfW = wallGap?.gapHalfW ?: 0f,
