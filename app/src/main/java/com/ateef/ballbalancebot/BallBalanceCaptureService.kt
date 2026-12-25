@@ -35,6 +35,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.view.Surface
@@ -95,10 +96,11 @@ class BallBalanceCaptureService : Service() {
         style = Paint.Style.STROKE
         strokeWidth = 4.5f
     }
-    private val recFingerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#4ADE80")
+    private val recVibPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CC4ADE80")
         style = Paint.Style.STROKE
-        strokeWidth = 5f
+        strokeWidth = 6f
+        strokeCap = Paint.Cap.ROUND
     }
     private val recDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#EF4444")
@@ -127,7 +129,7 @@ class BallBalanceCaptureService : Service() {
     private var prevBallX = -1f
     private var prevScanTimeMs = 0L
     private var smoothVelX = 0f
-    private var virtualFingerX = -1f
+    private var smoothBiasCenterX = -1f
     private var missingBallFrames = 0
 
     private var fpsCounter = 0
@@ -145,7 +147,7 @@ class BallBalanceCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        workerThread = HandlerThread("BallBalance60Fps", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+        workerThread = HandlerThread("BallBalanceVib60", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
         workerHandler = Handler(workerThread.looper)
     }
 
@@ -293,9 +295,16 @@ class BallBalanceCaptureService : Service() {
                         else -> Color.parseColor("#38BDF8")
                     }
                     canvas.drawRect(s.ballRect.left * sx, s.ballRect.top * sy, s.ballRect.right * sx, s.ballRect.bottom * sy, recBoxPaint)
-                    if (s.fingerX > 0f && s.fingerY > 0f) {
-                        canvas.drawCircle(s.fingerX * sx, s.fingerY * sy, 22f, recFingerPaint)
-                        canvas.drawCircle(s.fingerX * sx, s.fingerY * sy, 7f, recDotPaint)
+
+                    if (s.vibCenterX > 0f && s.fingerY > 0f) {
+                        val lx = (s.vibCenterX - s.vibAmpPx).coerceIn(screenW * 0.14f, screenW * 0.86f) * sx
+                        val rx = (s.vibCenterX + s.vibAmpPx).coerceIn(screenW * 0.14f, screenW * 0.86f) * sx
+                        val fy = s.fingerY * sy
+                        canvas.drawLine(lx, fy, rx, fy, recVibPaint)
+                        val t = (SystemClock.elapsedRealtime() % 72L) / 72f
+                        val tri = if (t < 0.5f) t * 2f else (1f - t) * 2f
+                        val dx = lx + (rx - lx) * tri
+                        canvas.drawCircle(dx, fy, 8f, recDotPaint)
                     }
                     if (s.debugLine.isNotEmpty()) {
                         canvas.drawRoundRect(14f, 18f, recWidth - 14f, 64f, 14f, 14f, recTextBgPaint)
@@ -406,11 +415,11 @@ class BallBalanceCaptureService : Service() {
         val channelId = "ball_balance_channel"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(channelId, "Ball Balance 60FPS Bot", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, "Ball Balance Vibrate Bot", NotificationManager.IMPORTANCE_LOW)
         )
         val notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Ball Balance PD Bot Active")
-            .setContentText("Continuous closed-loop ball stabilizer running")
+            .setContentTitle("Ball Balance Vibrate Bot Active")
+            .setContentText("Non-stop rapid L-R vibration stabilizer running")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .build()
@@ -526,17 +535,13 @@ class BallBalanceCaptureService : Service() {
     }
 
     private fun isBallBlue(r: Int, g: Int, b: Int): Boolean {
-        return b >= 190 && r in 20..125 && g in 115..220 && (b - r) >= 75
+        return b >= 175 && r in 18..135 && g in 105..225 && (b - r) >= 65
     }
 
     private fun isBallYellow(r: Int, g: Int, b: Int): Boolean {
         return r >= 210 && g in 175..248 && b <= 82 && (r - b) >= 135 && (g - b) >= 100
     }
 
-    /**
-     * Calibrates the wooden stick's horizontal center from the bright yellow collar bands
-     * on the pole (0.44H..0.58H), clamped around 0.50W.
-     */
     private fun calibrateStickCenterX(strip: StripData, topY: Int): Float {
         val w = strip.width
         val h = strip.height
@@ -581,19 +586,16 @@ class BallBalanceCaptureService : Service() {
         return smoothStickX
     }
 
-    /**
-     * Checks the top target ring color (0.324H..0.362H) to detect Blue (0), Yellow (1), or Red (2) danger.
-     */
     private fun detectRingDanger(strip: StripData, topY: Int, stickX: Float): Int {
         val w = strip.width
         val h = strip.height
         val stride = strip.rowStride
         val bytes = strip.bytes
 
-        val x0 = (stickX - screenW * 0.115f).toInt().coerceIn(0, w - 1)
-        val x1 = (stickX + screenW * 0.115f).toInt().coerceIn(x0 + 1, w)
-        val y0 = ((screenH * 0.324f).toInt() - topY).coerceIn(0, h - 1)
-        val y1 = ((screenH * 0.362f).toInt() - topY).coerceIn(y0 + 1, h)
+        val x0 = (stickX - screenW * 0.125f).toInt().coerceIn(0, w - 1)
+        val x1 = (stickX + screenW * 0.125f).toInt().coerceIn(x0 + 1, w)
+        val y0 = ((screenH * 0.318f).toInt() - topY).coerceIn(0, h - 1)
+        val y1 = ((screenH * 0.365f).toInt() - topY).coerceIn(y0 + 1, h)
 
         val stepX = maxOf(3, screenW / 220)
         val stepY = maxOf(2, screenH / 800)
@@ -628,8 +630,9 @@ class BallBalanceCaptureService : Service() {
     }
 
     /**
-     * Tracks the blue-and-yellow striped balance ball in 0.205H..0.320H.
-     * Returns (ballCenterX, minX, maxX, topScreenY, botScreenY) or null if the ball has fallen off / Game Over.
+     * Two-pass blue-first ball detector:
+     * 1. Locks onto the ball's sky-blue panels (0.195H..0.360H) so yellow '+2' popups above it are ignored.
+     * 2. Refines centroid using yellow stripe pixels strictly inside the blue bounding box.
      */
     private fun findBalanceBall(strip: StripData, topY: Int): FloatArray? {
         val w = strip.width
@@ -637,22 +640,23 @@ class BallBalanceCaptureService : Service() {
         val stride = strip.rowStride
         val bytes = strip.bytes
 
-        val x0 = (screenW * 0.18f).toInt().coerceIn(0, w - 1)
-        val x1 = (screenW * 0.82f).toInt().coerceIn(x0 + 1, w)
-        val y0 = ((screenH * 0.205f).toInt() - topY).coerceIn(0, h - 1)
-        val y1 = ((screenH * 0.320f).toInt() - topY).coerceIn(y0 + 1, h)
+        val x0 = (screenW * 0.16f).toInt().coerceIn(0, w - 1)
+        val x1 = (screenW * 0.84f).toInt().coerceIn(x0 + 1, w)
+        val y0 = ((screenH * 0.195f).toInt() - topY).coerceIn(0, h - 1)
+        val y1 = ((screenH * 0.360f).toInt() - topY).coerceIn(y0 + 1, h)
 
         val stepX = maxOf(3, screenW / 270)
         val stepY = maxOf(3, screenH / 640)
 
         var blueHits = 0
-        var weightedSumX = 0.0
-        var totalWeight = 0.0
+        var sumX = 0.0
+        var totalW = 0.0
         var minX = Int.MAX_VALUE
         var maxX = -1
         var minY = Int.MAX_VALUE
         var maxY = -1
 
+        // Pass 1: blue ball panels only (completely ignores floating yellow '+2' text above the ball)
         var y = y0
         while (y < y1) {
             val rowOff = y * stride
@@ -664,15 +668,8 @@ class BallBalanceCaptureService : Service() {
                 val b = bytes[i + 2].toInt() and 0xFF
                 if (isBallBlue(r, g, b)) {
                     blueHits++
-                    weightedSumX += x * 1.4
-                    totalWeight += 1.4
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                } else if (isBallYellow(r, g, b)) {
-                    weightedSumX += x * 1.0
-                    totalWeight += 1.0
+                    sumX += x * 1.5
+                    totalW += 1.5
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
@@ -683,11 +680,34 @@ class BallBalanceCaptureService : Service() {
             y += stepY
         }
 
-        // Require actual blue ball panels so beige floor/crates never false-trigger when ball drops
-        val minBlueNeeded = maxOf(14, (screenW * screenH) / 110000)
+        val minBlueNeeded = maxOf(10, (screenW * screenH) / 135000)
         if (blueHits < minBlueNeeded || maxX <= minX || maxY <= minY) return null
 
-        val cx = (weightedSumX / totalWeight).toFloat()
+        // Pass 2: refine center using yellow stripe strictly inside the blue ball bounds
+        val yx0 = (minX - 6).coerceIn(x0, x1 - 1)
+        val yx1 = (maxX + 6).coerceIn(yx0 + 1, x1)
+        val yy0 = minY.coerceIn(y0, y1 - 1)
+        val yy1 = maxY.coerceIn(yy0 + 1, y1)
+
+        y = yy0
+        while (y < yy1) {
+            val rowOff = y * stride
+            var x = yx0
+            while (x < yx1) {
+                val i = rowOff + x * 4
+                val r = bytes[i].toInt() and 0xFF
+                val g = bytes[i + 1].toInt() and 0xFF
+                val b = bytes[i + 2].toInt() and 0xFF
+                if (isBallYellow(r, g, b)) {
+                    sumX += x
+                    totalW += 1.0
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+
+        val cx = (sumX / totalW).toFloat()
         return floatArrayOf(
             cx,
             minX.toFloat(),
@@ -697,19 +717,23 @@ class BallBalanceCaptureService : Service() {
         )
     }
 
-    /**
-     * Checks for the white 'Play again' button at (0.80W, 0.835H) on the Round Complete screen.
-     */
-    private fun isPlayAgainVisible(btnStrip: StripData, btnTopY: Int): Boolean {
-        val w = btnStrip.width
-        val h = btnStrip.height
-        val stride = btnStrip.rowStride
-        val bytes = btnStrip.bytes
+    private fun checkRectWhiteRatio(
+        strip: StripData,
+        stripTopY: Int,
+        rx0: Float,
+        ry0: Float,
+        rx1: Float,
+        ry1: Float
+    ): Float {
+        val w = strip.width
+        val h = strip.height
+        val stride = strip.rowStride
+        val bytes = strip.bytes
 
-        val x0 = (screenW * 0.72f).toInt().coerceIn(0, w - 1)
-        val x1 = (screenW * 0.89f).toInt().coerceIn(x0 + 1, w)
-        val y0 = ((screenH * 0.822f).toInt() - btnTopY).coerceIn(0, h - 1)
-        val y1 = ((screenH * 0.848f).toInt() - btnTopY).coerceIn(y0 + 1, h)
+        val x0 = (screenW * rx0).toInt().coerceIn(0, w - 1)
+        val x1 = (screenW * rx1).toInt().coerceIn(x0 + 1, w)
+        val y0 = ((screenH * ry0).toInt() - stripTopY).coerceIn(0, h - 1)
+        val y1 = ((screenH * ry1).toInt() - stripTopY).coerceIn(y0 + 1, h)
 
         var whiteHits = 0
         var total = 0
@@ -724,11 +748,11 @@ class BallBalanceCaptureService : Service() {
                 val g = bytes[i + 1].toInt() and 0xFF
                 val b = bytes[i + 2].toInt() and 0xFF
                 if (r > 235 && g > 235 && b > 235) whiteHits++
-                x += 6
+                x += 8
             }
-            y += 4
+            y += 5
         }
-        return total > 0 && whiteHits.toFloat() / total >= 0.45f
+        return if (total > 0) whiteHits.toFloat() / total else 0f
     }
 
     private fun grabLatestFrame() {
@@ -742,12 +766,12 @@ class BallBalanceCaptureService : Service() {
         var fullRecBmp: Bitmap? = null
 
         try {
-            val mainTopY = (screenH * 0.19f).toInt()
+            val mainTopY = (screenH * 0.18f).toInt()
             val mainH = (screenH * 0.42f).toInt().coerceAtMost(screenH - mainTopY)
             val mainStrip = readRowsIntoByteArray(image, screenW, mainTopY, mainH, isMain = true)
 
-            val btnTopY = (screenH * 0.80f).toInt()
-            val btnH = (screenH * 0.08f).toInt().coerceAtMost(screenH - btnTopY)
+            val btnTopY = (screenH * 0.71f).toInt()
+            val btnH = (screenH * 0.16f).toInt().coerceAtMost(screenH - btnTopY)
             val btnStrip = readRowsIntoByteArray(image, screenW, btnTopY, btnH, isMain = false)
 
             if (isRecording && (now - lastRecFrameMs >= 32L)) {
@@ -771,107 +795,123 @@ class BallBalanceCaptureService : Service() {
                 return
             }
 
+            // Detect Round Complete feed sheet first so we never fight the Play again screen
+            val playAgainVisible = btnStrip != null &&
+                checkRectWhiteRatio(btnStrip, btnTopY, 0.71f, 0.822f, 0.89f, 0.848f) >= 0.45f
+            val roundToastVisible = btnStrip != null &&
+                checkRectWhiteRatio(btnStrip, btnTopY, 0.25f, 0.720f, 0.75f, 0.785f) >= 0.55f
+
+            if (playAgainVisible || roundToastVisible) {
+                latestOverlay = null
+                prevBallX = -1f
+                smoothVelX = 0f
+                smoothBiasCenterX = -1f
+                service.releaseContinuousDrag()
+                if (playAgainVisible) {
+                    service.clearOverlay("⠿ ${measuredFps}fps | RETRY")
+                    service.tapPlayAgain(screenW * 0.80f, screenH * 0.835f)
+                } else {
+                    service.clearOverlay("⠿ ${measuredFps}fps | FEED")
+                }
+                if (fullRecBmp != null) encodeFullFrame(fullRecBmp)
+                return
+            }
+
             val stickX = calibrateStickCenterX(mainStrip, mainTopY)
             val ringDanger = detectRingDanger(mainStrip, mainTopY, stickX)
             val ball = findBalanceBall(mainStrip, mainTopY)
+            val mode = BallBalanceAccessibilityService.controlMode
+            val dragY = screenH * 0.79f
 
             if (ball == null) {
                 missingBallFrames++
                 prevBallX = -1f
                 smoothVelX = 0f
-                virtualFingerX = -1f
                 latestOverlay = null
 
-                if (missingBallFrames >= 3) {
+                // In pure VIB modes, allow brief 4-frame flicker tolerance without interrupting vibration
+                val maxMiss = if (mode <= BallBalanceAccessibilityService.MODE_VIB_L) 5 else 3
+                if (missingBallFrames >= maxMiss) {
+                    smoothBiasCenterX = -1f
                     service.releaseContinuousDrag()
+                    service.clearOverlay("⠿ ${measuredFps}fps | WAIT BALL")
                 }
-
-                if (btnStrip != null && isPlayAgainVisible(btnStrip, btnTopY)) {
-                    service.clearOverlay("⠿ ${measuredFps}fps | ROUND END → RETRY")
-                    service.tapPlayAgain(screenW * 0.80f, screenH * 0.835f)
-                } else {
-                    service.clearOverlay("⠿ ${measuredFps}fps | WAIT BALL...")
-                }
-
                 if (fullRecBmp != null) encodeFullFrame(fullRecBmp)
                 return
             }
 
             missingBallFrames = 0
             val ballX = ball[0]
-            val ballRect = RectF(
-                ball[1] - 8f,
-                ball[3] - 6f,
-                ball[2] + 8f,
-                ball[4] + 6f
-            )
+            val ballRect = RectF(ball[1] - 6f, ball[3] - 4f, ball[2] + 6f, ball[4] + 4f)
 
-            // Compute smoothed horizontal velocity (px/s)
             val dtSec = if (prevScanTimeMs > 0L) ((now - prevScanTimeMs) / 1000f).coerceIn(0.008f, 0.080f) else 0.016f
             if (prevBallX > 0f) {
                 val rawVel = (ballX - prevBallX) / dtSec
-                smoothVelX = smoothVelX * 0.42f + rawVel * 0.58f
+                smoothVelX = smoothVelX * 0.45f + rawVel * 0.55f
             } else {
                 smoothVelX = 0f
             }
             prevBallX = ballX
             prevScanTimeMs = now
 
-            // PD Closed-Loop Control:
-            // Ball left of stick (ballX < stickX -> errorX > 0) -> steer finger RIGHT (+)
-            // Ball right of stick (ballX > stickX -> errorX < 0) -> steer finger LEFT (-)
-            val errorX = stickX - ballX
-            val deadzonePx = screenW * 0.004f
-            val effError = if (abs(errorX) < deadzonePx) 0f else errorX
+            // Determine vibration center & amplitude based on selected mode
+            val baseCenter = screenW * 0.50f
+            val vibCenterX: Float
+            val vibAmpPx: Float
+            val modeTag: String
 
-            val slickBoost = if (BallBalanceAccessibilityService.isHighGainMode) 1.32f else 1.0f
-            val dangerBoost = when (ringDanger) {
-                2 -> 1.45f
-                1 -> 1.20f
-                else -> 1.0f
+            when (mode) {
+                BallBalanceAccessibilityService.MODE_VIB_S -> {
+                    vibCenterX = baseCenter
+                    vibAmpPx = screenW * 0.045f
+                    modeTag = "VIB-S"
+                }
+                BallBalanceAccessibilityService.MODE_VIB_M -> {
+                    vibCenterX = baseCenter
+                    vibAmpPx = screenW * 0.095f
+                    modeTag = "VIB-M"
+                }
+                BallBalanceAccessibilityService.MODE_VIB_L -> {
+                    vibCenterX = baseCenter
+                    vibAmpPx = screenW * 0.165f
+                    modeTag = "VIB-L"
+                }
+                else -> {
+                    // PD+ (same-side inverted-pendulum catch) or PD- (opposite-side push), always vibrating
+                    val sign = if (mode == BallBalanceAccessibilityService.MODE_PD_SAME) 1f else -1f
+                    val ballOffset = ballX - stickX
+                    val dangerGain = when (ringDanger) {
+                        2 -> 1.45f
+                        1 -> 1.20f
+                        else -> 1.0f
+                    }
+                    val targetShift = (ballOffset * 2.8f + smoothVelX * 0.24f) * sign * dangerGain
+                    val desiredCenter = (baseCenter + targetShift).coerceIn(screenW * 0.30f, screenW * 0.70f)
+                    smoothBiasCenterX = if (smoothBiasCenterX < 0f) {
+                        desiredCenter
+                    } else {
+                        smoothBiasCenterX * 0.40f + desiredCenter * 0.60f
+                    }
+                    vibCenterX = smoothBiasCenterX
+                    vibAmpPx = screenW * when (ringDanger) {
+                        2 -> 0.105f
+                        1 -> 0.088f
+                        else -> 0.075f
+                    }
+                    modeTag = if (mode == BallBalanceAccessibilityService.MODE_PD_SAME) "PD+" else "PD-"
+                }
             }
-            val kp = 0.72f * slickBoost * dangerBoost
-            val kd = 0.115f * slickBoost * dangerBoost
 
-            val controlDeltaPx = (effError * kp) - (smoothVelX * kd)
-            val maxStepPx = screenW * 0.095f
-            val clampedDelta = controlDeltaPx.coerceIn(-maxStepPx, maxStepPx)
+            // Keep continuous non-stop vibrating hold active FIRST before UI redraw / encoding
+            service.steerVibratingDrag(vibCenterX, vibAmpPx, dragY, screenW.toFloat())
 
-            val minFingerX = screenW * 0.16f
-            val maxFingerX = screenW * 0.84f
-            val dragY = screenH * 0.79f
-
-            if (virtualFingerX < 0f) {
-                virtualFingerX = screenW * 0.50f
-            }
-
-            // Re-center virtual finger if it nears edge while ball is safely balanced
-            var recenter = false
-            if ((virtualFingerX < screenW * 0.22f || virtualFingerX > screenW * 0.78f) &&
-                abs(errorX) < screenW * 0.025f &&
-                ringDanger == 0
-            ) {
-                virtualFingerX = screenW * 0.50f
-                recenter = true
-            } else {
-                virtualFingerX = (virtualFingerX + clampedDelta).coerceIn(minFingerX, maxFingerX)
-            }
-
-            // Dispatch continuous drag FIRST before UI redraw / video encoding
-            service.steerContinuousDrag(virtualFingerX, dragY, recenter)
-
-            val errPct = ((errorX / screenW) * 100f).toInt()
-            val dirTag = when {
-                clampedDelta > 6f -> "→R"
-                clampedDelta < -6f -> "←L"
-                else -> "HOLD"
-            }
+            val errPct = (((ballX - stickX) / screenW) * 100f).toInt()
             val dangerTag = when (ringDanger) {
-                2 -> "RED!"
-                1 -> "WARN"
-                else -> "SAFE"
+                2 -> "RED"
+                1 -> "WRN"
+                else -> "OK"
             }
-            val dbgLine = "${measuredFps}fps | E:${if (errPct >= 0) "+$errPct" else "$errPct"} $dangerTag $dirTag"
+            val dbgLine = "${measuredFps}fps | E:${if (errPct >= 0) "+$errPct" else "$errPct"} $dangerTag $modeTag"
 
             val ovState = BallBalanceAccessibilityService.OverlayState(
                 active = true,
@@ -880,7 +920,8 @@ class BallBalanceCaptureService : Service() {
                 ballRect = ballRect,
                 ballCenterX = ballX,
                 ringDangerLevel = ringDanger,
-                fingerX = virtualFingerX,
+                vibCenterX = vibCenterX,
+                vibAmpPx = vibAmpPx,
                 fingerY = dragY,
                 isDragging = BallBalanceAccessibilityService.isAutoPlayMode,
                 debugLine = dbgLine

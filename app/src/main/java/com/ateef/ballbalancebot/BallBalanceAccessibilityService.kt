@@ -29,10 +29,16 @@ import kotlin.math.abs
 class BallBalanceAccessibilityService : AccessibilityService() {
 
     companion object {
+        const val MODE_VIB_S = 0
+        const val MODE_VIB_M = 1
+        const val MODE_VIB_L = 2
+        const val MODE_PD_SAME = 3
+        const val MODE_PD_OPP = 4
+
         @Volatile var instance: BallBalanceAccessibilityService? = null
         @Volatile var isScanningActive = false
         @Volatile var isAutoPlayMode = false
-        @Volatile var isHighGainMode = true
+        @Volatile var controlMode = MODE_VIB_M
     }
 
     data class OverlayState(
@@ -42,7 +48,8 @@ class BallBalanceAccessibilityService : AccessibilityService() {
         val ballRect: RectF,
         val ballCenterX: Float,
         val ringDangerLevel: Int, // 0 = blue/safe, 1 = yellow/warn, 2 = red/danger
-        val fingerX: Float,
+        val vibCenterX: Float,
+        val vibAmpPx: Float,
         val fingerY: Float,
         val isDragging: Boolean,
         val debugLine: String = ""
@@ -52,7 +59,7 @@ class BallBalanceAccessibilityService : AccessibilityService() {
     private lateinit var controlBar: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var modeBtn: TextView
-    private lateinit var gainBtn: TextView
+    private lateinit var vibBtn: TextView
     private lateinit var recBtn: TextView
     private lateinit var barParams: WindowManager.LayoutParams
 
@@ -64,12 +71,14 @@ class BallBalanceAccessibilityService : AccessibilityService() {
     private var isRecordingUi = false
     private var recordStartElapsed = 0L
 
-    // Continuous finger drag state
+    // Continuous non-stop vibration state
     private var activeStroke: GestureDescription.StrokeDescription? = null
     private var currentFingerX = -1f
     private var currentFingerY = -1f
-    @Volatile private var desiredFingerX = -1f
-    @Volatile private var desiredFingerY = -1f
+    @Volatile private var targetCenterX = -1f
+    @Volatile private var targetAmpPx = 90f
+    @Volatile private var targetDragY = -1f
+    @Volatile private var targetScreenW = 1080f
     @Volatile private var shouldHoldDrag = false
     private var strokeDispatchedAtMs = 0L
     private var lastPlayAgainTapMs = 0L
@@ -114,10 +123,16 @@ class BallBalanceAccessibilityService : AccessibilityService() {
             strokeWidth = 5f
             strokeCap = Paint.Cap.ROUND
         }
+        private val vibRangePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC4ADE80")
+            style = Paint.Style.STROKE
+            strokeWidth = 9f
+            strokeCap = Paint.Cap.ROUND
+        }
         private val fingerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#4ADE80")
             style = Paint.Style.STROKE
-            strokeWidth = 7f
+            strokeWidth = 6f
         }
         private val fingerDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#EF4444")
@@ -134,7 +149,6 @@ class BallBalanceAccessibilityService : AccessibilityService() {
             canvas.translate(-winLoc[0].toFloat(), -winLoc[1].toFloat())
             val fullW = (winLoc[0] + width).toFloat()
 
-            // Vertical center balance guide line
             canvas.drawLine(s.stickX, s.ringY - 190f, s.stickX, s.ringY + 120f, stickLinePaint)
 
             val accent = when (s.ringDangerLevel) {
@@ -143,22 +157,29 @@ class BallBalanceAccessibilityService : AccessibilityService() {
                 else -> Color.parseColor("#38BDF8")
             }
 
-            ballFillPaint.color = Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent))
+            ballFillPaint.color = Color.argb(50, Color.red(accent), Color.green(accent), Color.blue(accent))
             ballBoxPaint.color = accent
             canvas.drawRoundRect(s.ballRect, 24f, 24f, ballFillPaint)
             canvas.drawRoundRect(s.ballRect, 24f, 24f, ballBoxPaint)
 
-            // Offset vector between ball center and stick center
             val cy = s.ballRect.centerY()
             canvas.drawLine(s.stickX, cy, s.ballCenterX, cy, vecPaint)
             canvas.drawCircle(s.ballCenterX, cy, 9f, fingerDotPaint)
 
-            // Bottom continuous drag track & virtual finger position
-            if (s.fingerX > 0f && s.fingerY > 0f) {
-                canvas.drawLine(fullW * 0.20f, s.fingerY, fullW * 0.80f, s.fingerY, trackPaint)
+            if (s.vibCenterX > 0f && s.fingerY > 0f) {
+                val leftLim = (s.vibCenterX - s.vibAmpPx).coerceIn(fullW * 0.14f, fullW * 0.86f)
+                val rightLim = (s.vibCenterX + s.vibAmpPx).coerceIn(fullW * 0.14f, fullW * 0.86f)
+                canvas.drawLine(fullW * 0.14f, s.fingerY, fullW * 0.86f, s.fingerY, trackPaint)
+                vibRangePaint.color = if (s.isDragging) Color.parseColor("#CC4ADE80") else Color.parseColor("#CCFBBF24")
+                canvas.drawLine(leftLim, s.fingerY, rightLim, s.fingerY, vibRangePaint)
+
+                // Show live animated dot sweeping across vibration range
+                val t = (SystemClock.elapsedRealtime() % 72L) / 72f
+                val tri = if (t < 0.5f) t * 2f else (1f - t) * 2f
+                val dotX = leftLim + (rightLim - leftLim) * tri
                 fingerRingPaint.color = if (s.isDragging) Color.parseColor("#4ADE80") else Color.parseColor("#FBBF24")
-                canvas.drawCircle(s.fingerX, s.fingerY, 34f, fingerRingPaint)
-                canvas.drawCircle(s.fingerX, s.fingerY, 11f, fingerDotPaint)
+                canvas.drawCircle(dotX, s.fingerY, 26f, fingerRingPaint)
+                canvas.drawCircle(dotX, s.fingerY, 9f, fingerDotPaint)
             }
 
             canvas.restore()
@@ -209,38 +230,38 @@ class BallBalanceAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 16
-            y = 128
+            x = 12
+            y = 126
         }
 
         controlBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(14, 7, 10, 7)
+            setPadding(12, 7, 8, 7)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#EB18181B"))
                 cornerRadius = 40f
-                setStroke(2, Color.parseColor("#38BDF8"))
+                setStroke(2, Color.parseColor("#4ADE80"))
             }
         }
 
         statusText = TextView(this).apply {
-            text = "⠿ 60fps | READY"
+            text = "⠿ READY"
             setTextColor(Color.WHITE)
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, 10, 0)
+            setPadding(0, 0, 8, 0)
         }
 
         modeBtn = TextView(this).apply {
             text = "✋ GUIDE"
             setTextColor(Color.BLACK)
-            textSize = 11.5f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(13, 6, 13, 6)
+            setPadding(11, 6, 11, 6)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FBBF24"))
-                cornerRadius = 26f
+                cornerRadius = 24f
             }
             setOnClickListener {
                 isAutoPlayMode = !isAutoPlayMode
@@ -255,42 +276,57 @@ class BallBalanceAccessibilityService : AccessibilityService() {
             }
         }
 
-        gainBtn = TextView(this).apply {
-            text = "🔥 SLICK+"
+        vibBtn = TextView(this).apply {
+            text = "〰️ VIB-M"
             setTextColor(Color.WHITE)
-            textSize = 11.5f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(13, 6, 13, 6)
+            setPadding(11, 6, 11, 6)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#2563EB"))
-                cornerRadius = 26f
+                cornerRadius = 24f
             }
             setOnClickListener {
-                isHighGainMode = !isHighGainMode
-                if (isHighGainMode) {
-                    text = "🔥 SLICK+"
-                    (background as GradientDrawable).setColor(Color.parseColor("#2563EB"))
-                } else {
-                    text = "⚖️ NORM"
-                    (background as GradientDrawable).setColor(Color.parseColor("#3F3F46"))
+                controlMode = (controlMode + 1) % 5
+                when (controlMode) {
+                    MODE_VIB_S -> {
+                        text = "〰️ VIB-S"
+                        (background as GradientDrawable).setColor(Color.parseColor("#0284C7"))
+                    }
+                    MODE_VIB_M -> {
+                        text = "〰️ VIB-M"
+                        (background as GradientDrawable).setColor(Color.parseColor("#2563EB"))
+                    }
+                    MODE_VIB_L -> {
+                        text = "〰️ VIB-L"
+                        (background as GradientDrawable).setColor(Color.parseColor("#7C3AED"))
+                    }
+                    MODE_PD_SAME -> {
+                        text = "⚖️ PD+"
+                        (background as GradientDrawable).setColor(Color.parseColor("#059669"))
+                    }
+                    MODE_PD_OPP -> {
+                        text = "⚖️ PD-"
+                        (background as GradientDrawable).setColor(Color.parseColor("#D97706"))
+                    }
                 }
             }
         }
 
-        val gainParams = LinearLayout.LayoutParams(
+        val vibParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = 8 }
+        ).apply { leftMargin = 6 }
 
         recBtn = TextView(this).apply {
             text = "⏺ REC"
             setTextColor(Color.WHITE)
-            textSize = 11.5f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(13, 6, 13, 6)
+            setPadding(11, 6, 11, 6)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#3F3F46"))
-                cornerRadius = 26f
+                cornerRadius = 24f
                 setStroke(2, Color.parseColor("#EF4444"))
             }
             setOnClickListener {
@@ -311,7 +347,7 @@ class BallBalanceAccessibilityService : AccessibilityService() {
         val recParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = 8 }
+        ).apply { leftMargin = 6 }
 
         var initX = 0
         var initY = 0
@@ -338,7 +374,7 @@ class BallBalanceAccessibilityService : AccessibilityService() {
 
         controlBar.addView(statusText)
         controlBar.addView(modeBtn)
-        controlBar.addView(gainBtn, gainParams)
+        controlBar.addView(vibBtn, vibParams)
         controlBar.addView(recBtn, recParams)
         windowManager.addView(controlBar, barParams)
     }
@@ -386,7 +422,6 @@ class BallBalanceAccessibilityService : AccessibilityService() {
     }
 
     fun clearOverlay(status: String) {
-        releaseContinuousDrag()
         mainHandler.post {
             if (::statusText.isInitialized && status != lastStatus) {
                 lastStatus = status
@@ -400,32 +435,44 @@ class BallBalanceAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Maintains a continuous finger hold & horizontal drag at dragY so the ball is steered smoothly
-     * without finger-lift jitter.
+     * Sustains a continuous non-stop back-and-forth vibrating finger hold around centerX.
+     * Each chained continueStroke executes 2 full L<->R oscillation cycles in one gesture
+     * for smooth high-frequency motion without inter-call stalls.
      */
-    fun steerContinuousDrag(targetX: Float, dragY: Float, recenterFinger: Boolean) {
+    fun steerVibratingDrag(centerX: Float, ampPx: Float, dragY: Float, screenW: Float) {
         if (!isAutoPlayMode) {
             releaseContinuousDrag()
             return
         }
 
-        desiredFingerX = targetX
-        desiredFingerY = dragY
+        targetCenterX = centerX
+        targetAmpPx = ampPx
+        targetDragY = dragY
+        targetScreenW = screenW
         shouldHoldDrag = true
 
         mainHandler.post {
             if (!isAutoPlayMode || !shouldHoldDrag) return@post
 
-            // Watchdog if a stroke callback was dropped by the OS
-            if (activeStroke != null && (SystemClock.elapsedRealtime() - strokeDispatchedAtMs) > 220L) {
+            // Watchdog clears stroke lock if an OS gesture callback was dropped
+            if (activeStroke != null && (SystemClock.elapsedRealtime() - strokeDispatchedAtMs) > 260L) {
                 activeStroke = null
             }
 
             if (activeStroke == null) {
-                val startX = if (recenterFinger || currentFingerX < 0f) targetX else currentFingerX
+                val minX = screenW * 0.14f
+                val maxX = screenW * 0.86f
+                val startX = (centerX - ampPx).coerceIn(minX, maxX)
                 currentFingerX = startX
                 currentFingerY = dragY
-                dispatchSegment(previous = null, fromX = startX, toX = targetX, y = dragY, keepDown = true)
+                dispatchVibeBurst(
+                    previous = null,
+                    startX = startX,
+                    centerX = centerX,
+                    ampPx = ampPx,
+                    y = dragY,
+                    screenW = screenW
+                )
             }
         }
     }
@@ -449,32 +496,63 @@ class BallBalanceAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dispatchSegment(
+    private fun dispatchVibeBurst(
         previous: GestureDescription.StrokeDescription?,
-        fromX: Float,
-        toX: Float,
+        startX: Float,
+        centerX: Float,
+        ampPx: Float,
         y: Float,
-        keepDown: Boolean
+        screenW: Float
     ) {
-        val clampedToX = toX
+        val minX = screenW * 0.14f
+        val maxX = screenW * 0.86f
+        var leftX = (centerX - ampPx).coerceIn(minX, maxX)
+        var rightX = (centerX + ampPx).coerceIn(minX, maxX)
+        if (rightX - leftX < 36f) {
+            val mid = (leftX + rightX) * 0.5f
+            leftX = (mid - 18f).coerceIn(minX, maxX - 36f)
+            rightX = leftX + 36f
+        }
+
+        // Start smoothly from the previous stroke's exact end X and perform 2 full L<->R cycles
+        val startGoingRight = abs(startX - leftX) <= abs(startX - rightX)
+        val endX = if (startGoingRight) leftX else rightX
+
         val path = Path().apply {
-            moveTo(fromX, y)
-            lineTo(clampedToX, y)
+            moveTo(startX, y)
+            if (startGoingRight) {
+                lineTo(rightX, y)
+                lineTo(leftX, y)
+                lineTo(rightX, y)
+                lineTo(leftX, y)
+            } else {
+                lineTo(leftX, y)
+                lineTo(rightX, y)
+                lineTo(leftX, y)
+                lineTo(rightX, y)
+            }
+        }
+
+        val durationMs = when (controlMode) {
+            MODE_VIB_S -> 64L
+            MODE_VIB_L -> 84L
+            else -> 72L
         }
 
         val stroke = try {
             if (previous == null) {
-                GestureDescription.StrokeDescription(path, 0L, 24L, keepDown)
+                GestureDescription.StrokeDescription(path, 0L, durationMs, true)
             } else {
-                previous.continueStroke(path, 0L, 24L, keepDown)
+                previous.continueStroke(path, 0L, durationMs, true)
             }
         } catch (_: Exception) {
             activeStroke = null
+            currentFingerX = -1f
             return
         }
 
         activeStroke = stroke
-        currentFingerX = clampedToX
+        currentFingerX = endX
         currentFingerY = y
         strokeDispatchedAtMs = SystemClock.elapsedRealtime()
 
@@ -488,10 +566,10 @@ class BallBalanceAccessibilityService : AccessibilityService() {
                         currentFingerX = -1f
                         return
                     }
-                    val nextX = desiredFingerX
-                    val nextY = desiredFingerY
-                    if (nextX > 0f && nextY > 0f) {
-                        dispatchSegment(stroke, currentFingerX, nextX, nextY, true)
+                    val cx = targetCenterX
+                    val yNow = targetDragY
+                    if (cx > 0f && yNow > 0f) {
+                        dispatchVibeBurst(stroke, currentFingerX, cx, targetAmpPx, yNow, targetScreenW)
                     } else {
                         activeStroke = null
                     }
@@ -516,7 +594,7 @@ class BallBalanceAccessibilityService : AccessibilityService() {
     fun tapPlayAgain(x: Float, y: Float) {
         if (!isAutoPlayMode) return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastPlayAgainTapMs < 1300L) return
+        if (now - lastPlayAgainTapMs < 1400L) return
         lastPlayAgainTapMs = now
         releaseContinuousDrag()
 
